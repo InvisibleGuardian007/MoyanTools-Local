@@ -43,6 +43,7 @@ function newSession(pin) {
     salt=Buffer.from(box.salt,'base64'); key=derive(pin,salt); data=decrypt(box,key);
     if(!Array.isArray(data.accounts)) data.accounts=[];
     if(!Array.isArray(data.quarantinedAccounts)) data.quarantinedAccounts=[];
+    if(!Array.isArray(data.tasks)) data.tasks=[];
     const keep=[];
     for(const account of data.accounts) {
       if(isValidAccountEmail(account.email)) keep.push(account);
@@ -54,7 +55,7 @@ function newSession(pin) {
     if(dirty) data.accounts=keep;
   } else {
     salt=crypto.randomBytes(16); key=derive(pin,salt);
-    data={accounts:[],quarantinedAccounts:[],createdAt:new Date().toISOString()};
+    data={accounts:[],quarantinedAccounts:[],tasks:[],createdAt:new Date().toISOString()};
     dirty=true;
   }
   if(dirty) fs.writeFileSync(VAULT_FILE,JSON.stringify(encryptPayload(data,key,salt)),'utf8');
@@ -64,6 +65,16 @@ function save(sess) {
   const tmp=VAULT_FILE+'.tmp';
   fs.writeFileSync(tmp,JSON.stringify(encryptPayload(sess.data,sess.key,sess.salt)));
   fs.renameSync(tmp,VAULT_FILE);
+}
+function recordTask(sess,task){
+  if(!Array.isArray(sess.data.tasks))sess.data.tasks=[];
+  sess.data.tasks.unshift({id:crypto.randomUUID(),createdAt:new Date().toISOString(),type:safeText(task.type,40),source:safeText(task.source,100),format:safeText(task.format,40),inputCount:Math.max(0,Number(task.inputCount)||0),successCount:Math.max(0,Number(task.successCount)||0),skipped:Math.max(0,Number(task.skipped)||0),status:safeText(task.status||'完成',24),detail:safeText(task.detail,160)});
+  sess.data.tasks=sess.data.tasks.slice(0,200);
+}
+function detectInputFormat(text){
+  const s=String(text||'').replace(/^\uFEFF/,'').trim();if(!s)return '空内容';
+  if(s.startsWith('{')||s.startsWith('[')){try{JSON.parse(s);return 'JSON'}catch{if(s.split(/\r?\n/).filter(Boolean).every(x=>{try{JSON.parse(x);return true}catch{return false}}))return 'JSONL';return 'JSON（格式异常）'}}
+  const first=s.split(/\r?\n/,1)[0];if(first.includes('\t'))return 'TSV';if(first.includes(',')&&/(email|邮箱|account|账号)/i.test(first))return 'CSV';if(first.includes('----'))return '账号分隔文本';if(first.includes('|'))return '竖线分隔文本';return 'TXT';
 }
 function getSession(req) {
   const t=(req.headers.authorization||'').replace(/^Bearer /,'');
@@ -248,18 +259,27 @@ document.title='MoyanTools · OAuth 凭据格式转换';
       return json(res,200,{ok:true});
     }
     if(u.pathname==='/api/list')return json(res,200,{accounts:publicAccounts(sess.data.accounts)});
+    if(u.pathname==='/api/tasks')return json(res,200,{tasks:(sess.data.tasks||[])});
+    if(u.pathname==='/api/task-log'){
+      recordTask(sess,{type:b.type,source:b.source,format:b.format,inputCount:b.inputCount,successCount:b.successCount,skipped:b.skipped,status:b.status,detail:b.detail});save(sess);return json(res,200,{ok:true,tasks:sess.data.tasks});
+    }
+    if(u.pathname==='/api/tasks/clear'){
+      sess.data.tasks=[];save(sess);return json(res,200,{ok:true,tasks:[]});
+    }
     if(u.pathname==='/api/preview'){
       const parsed=parseImport(b.text||'');
-      return json(res,200,{valid:parsed.rows.length,skipped:parsed.skipped,errors:parsed.errors});
+      return json(res,200,{valid:parsed.rows.length,skipped:parsed.skipped,errors:parsed.errors,detectedFormat:detectInputFormat(b.text||'')});
     }
     if(u.pathname==='/api/convert-preview'){
       const parsed=parseImport(b.text||'',false);
       const rows=parsed.rows.map(a=>({email:a.email,notes:a.notes||'',workspace:a.workspace||'',team:a.team||'',ip:a.ip||'',country:a.country||'',node:a.node||'',snapshot:a.snapshot||'',result:a.result||'',package:a.package||''}));
-      return json(res,200,{valid:rows.length,skipped:parsed.skipped,errors:parsed.errors,rows,notice:'通用格式只导出非秘密元数据；密码、2FA 种子和会话令牌不会进入明文转换文件。'});
+      recordTask(sess,{type:'格式识别',source:'粘贴内容 / 文件',format:detectInputFormat(b.text||''),inputCount:rows.length+parsed.skipped,successCount:rows.length,skipped:parsed.skipped});save(sess);
+      return json(res,200,{valid:rows.length,skipped:parsed.skipped,errors:parsed.errors,rows,detectedFormat:detectInputFormat(b.text||''),notice:'通用格式只导出非秘密元数据；密码、2FA 种子和会话令牌不会进入明文转换文件。'});
     }
     if(u.pathname==='/api/convert-vault'){
       const rows=sess.data.accounts.map(a=>({email:a.email,notes:a.notes||'',workspace:a.workspace||'',team:a.team||'',ip:a.ip||'',country:a.country||'',node:a.node||'',snapshot:a.snapshot||'',result:a.result||'',package:a.package||''}));
-      return json(res,200,{valid:rows.length,skipped:0,errors:[],rows,notice:'已从当前保险库读取非秘密元数据；密码、2FA 种子和会话令牌已排除。'});
+      recordTask(sess,{type:'读取保险库',source:'本地保险库',format:'内部数据',inputCount:rows.length,successCount:rows.length,skipped:0});save(sess);
+      return json(res,200,{valid:rows.length,skipped:0,errors:[],rows,detectedFormat:'本地保险库',notice:'已从当前保险库读取非秘密元数据；密码、2FA 种子和会话令牌已排除。'});
     }
     if(u.pathname==='/api/import'){
       const parsed=parseImport(b.text||'');let added=0,duplicates=0;
@@ -267,13 +287,14 @@ document.title='MoyanTools · OAuth 凭据格式转换';
         if(sess.data.accounts.some(x=>x.email.toLowerCase()===a.email.toLowerCase())){duplicates++;continue;}
         sess.data.accounts.push({id:crypto.randomUUID(),email:a.email,password:a.password,secret:a.secret,notes:a.notes,status:'待处理',createdAt:new Date().toISOString(),workspace:a.workspace,team:a.team,ip:a.ip,country:a.country,node:a.node,snapshot:a.snapshot,result:a.result,package:a.package});added++;
       }
+      recordTask(sess,{type:'账号导入',source:'手动粘贴 / 文件导入',format:detectInputFormat(b.text||''),inputCount:parsed.rows.length+parsed.skipped,successCount:added,skipped:parsed.skipped+duplicates,detail:'重复账号 '+duplicates+' 条'});
       save(sess);
       return json(res,200,{added,skipped:parsed.skipped,duplicates,errors:parsed.errors,accounts:publicAccounts(sess.data.accounts)});
     }
     if(u.pathname==='/api/add'){
       if(!isValidAccountEmail(b.email))return json(res,400,{error:'请输入有效邮箱地址'});
       sess.data.accounts.push({id:crypto.randomUUID(),email:safeText(b.email,320),password:String(b.password||''),secret:String(b.secret||''),notes:safeText(b.notes),workspace:safeText(b.workspace,180),team:safeText(b.team,180),ip:safeText(b.ip,80),country:safeText(b.country,80),node:safeText(b.node,180),snapshot:safeText(b.snapshot,120),result:safeText(b.result,180),package:safeText(b.package,120),status:'待处理',createdAt:new Date().toISOString()});
-      save(sess);return json(res,200,{accounts:publicAccounts(sess.data.accounts)});
+      recordTask(sess,{type:'单条添加',source:'手动录入',format:'账号记录',inputCount:1,successCount:1,skipped:0});save(sess);return json(res,200,{accounts:publicAccounts(sess.data.accounts)});
     }
     if(u.pathname==='/api/update-meta'){
       const a=sess.data.accounts.find(x=>x.id===b.id);if(!a)return json(res,404,{error:'账号不存在'});
