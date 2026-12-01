@@ -46,7 +46,7 @@ function newSession(pin) {
     if(!Array.isArray(data.tasks)) data.tasks=[];
     if(!Array.isArray(data.files)) data.files=[];
     if(!Array.isArray(data.folders)) data.folders=[];
-    for(const f of data.files){if(!Array.isArray(f.accountIds))f.accountIds=[];if(!Array.isArray(f.tags))f.tags=[];if(!Array.isArray(f.versions))f.versions=[];if(!f.folderId)f.folderId='root';if(!f.sha256&&f.contentBase64){f.sha256=crypto.createHash('sha256').update(Buffer.from(f.contentBase64,'base64')).digest('hex');dirty=true;}}
+    for(const f of data.files){if(!Array.isArray(f.accountIds))f.accountIds=[];if(!Array.isArray(f.tags))f.tags=[];if(!Array.isArray(f.versions))f.versions=[];if(!f.folderId)f.folderId='root';if(typeof f.favorite!=='boolean')f.favorite=false;if(!f.sha256&&f.contentBase64){f.sha256=crypto.createHash('sha256').update(Buffer.from(f.contentBase64,'base64')).digest('hex');dirty=true;}}
     const keep=[];
     for(const account of data.accounts) {
       if(isValidAccountEmail(account.email)) keep.push(account);
@@ -83,7 +83,7 @@ function getSession(req) {
   const t=(req.headers.authorization||'').replace(/^Bearer /,'');
   return sessions.get(t);
 }
-function publicFileMeta(f){return {id:f.id,name:f.name,category:f.category,format:f.format,size:f.size,mime:f.mime,createdAt:f.createdAt,updatedAt:f.updatedAt||'',folderId:f.folderId||'root',tags:Array.isArray(f.tags)?f.tags:[],accountIds:Array.isArray(f.accountIds)?f.accountIds:[],sha256:f.sha256||'',versions:(f.versions||[]).map(v=>({id:v.id,createdAt:v.createdAt,size:v.size,note:v.note||''}))};}
+function publicFileMeta(f){return {id:f.id,name:f.name,category:f.category,format:f.format,size:f.size,mime:f.mime,createdAt:f.createdAt,updatedAt:f.updatedAt||'',folderId:f.folderId||'root',tags:Array.isArray(f.tags)?f.tags:[],accountIds:Array.isArray(f.accountIds)?f.accountIds:[],sha256:f.sha256||'',favorite:!!f.favorite,versions:(f.versions||[]).map(v=>({id:v.id,createdAt:v.createdAt,size:v.size,note:v.note||''}))};}
 function publicAccounts(items) {
   return items.map(({id,email,password,secret,notes,status,createdAt,workspace,team,ip,country,node,snapshot,result,package:packageName})=>({
     id,email,hasPassword:!!password,hasTotp:!!secret,notes,status,createdAt,workspace:workspace||'',team:team||'',ip:ip||'',country:country||'',node:node||'',snapshot:snapshot||'',result:result||'',package:packageName||''
@@ -301,15 +301,15 @@ document.title='MoyanTools · OAuth 凭据格式转换';
         if(!name||!content)return json(res,400,{error:'文件名或内容为空'});
         if(!/^[A-Za-z0-9+/]*={0,2}$/.test(content))return json(res,400,{error:'文件编码无效'});
         const bytes=Buffer.from(content,'base64');
+        const ext=path.extname(name).toLowerCase();
+        if(!['.json','.jsonl','.csv','.tsv','.txt','.md','.log','.zip'].includes(ext))return json(res,415,{error:'仅支持 JSON / JSONL / CSV / TSV / TXT / MD / LOG / ZIP'});
+        if(bytes.length>2*1024*1024)return json(res,413,{error:'单个文件最大 2 MB'});
         const sha256=crypto.createHash('sha256').update(bytes).digest('hex');
         const duplicate=(sess.data.files||[]).find(f=>f.sha256===sha256);
         if(duplicate)return json(res,409,{error:'检测到重复文件：'+duplicate.name,duplicateId:duplicate.id});
-        if(bytes.length>2*1024*1024)return json(res,413,{error:'单个文件最大 2 MB'});
         if(sess.data.files.length>=100)return json(res,413,{error:'文件中心最多保存 100 个文件'});
         const category=['待整理','账号导入','转换结果','加密备份','其他'].includes(b.category)?b.category:'待整理';
         const text=bytes.toString('utf8');
-        const ext=path.extname(name).toLowerCase();
-        if(!['.json','.jsonl','.csv','.tsv','.txt','.md','.log','.zip'].includes(ext))return json(res,415,{error:'仅支持 JSON / JSONL / CSV / TSV / TXT / MD / LOG / ZIP'});
         const totalSize=(sess.data.files||[]).reduce((n,f)=>n+(Number(f.size)||0),0);if(totalSize+bytes.length>20*1024*1024)return json(res,413,{error:'文件中心总容量上限为 20 MB'});
         const format=({'.json':'JSON','.jsonl':'JSONL','.csv':'CSV','.tsv':'TSV','.txt':'TXT','.md':'Markdown','.log':'LOG','.zip':'ZIP'})[ext]||detectInputFormat(text);
         const accountIds=Array.isArray(b.accountIds)?b.accountIds.filter(id=>sess.data.accounts.some(a=>a.id===id)):[];
@@ -338,7 +338,7 @@ document.title='MoyanTools · OAuth 凭据格式转换';
       const f=sess.data.files.find(x=>x.id===b.id);if(!f)return json(res,404,{error:'文件不存在'});
       if('name' in b){const n=path.basename(safeText(b.name,180)).replace(/[\\/:*?\"<>|]/g,'_');if(!n)return json(res,400,{error:'文件名无效'});f.name=n;}
       if('folderId' in b){if(b.folderId!=='root'&&!sess.data.folders.some(x=>x.id===b.folderId))return json(res,400,{error:'文件夹不存在'});f.folderId=b.folderId;}
-      if('tags' in b){if(!Array.isArray(b.tags))return json(res,400,{error:'标签格式无效'});f.tags=[...new Set(b.tags.map(x=>safeText(x,24)).filter(Boolean))].slice(0,12);}
+      if('tags' in b){if(!Array.isArray(b.tags))return json(res,400,{error:'标签格式无效'});f.tags=[...new Set(b.tags.map(x=>safeText(x,24)).filter(Boolean))].slice(0,12);}if('favorite' in b)f.favorite=!!b.favorite;
       if('accountIds' in b){if(!Array.isArray(b.accountIds))return json(res,400,{error:'账号关联格式无效'});f.accountIds=[...new Set(b.accountIds.filter(id=>sess.data.accounts.some(a=>a.id===id)))];}
       f.updatedAt=new Date().toISOString();save(sess);return json(res,200,{file:publicFileMeta(f),files:sess.data.files.map(publicFileMeta)});
     }
@@ -367,6 +367,7 @@ document.title='MoyanTools · OAuth 凭据格式转换';
     if(u.pathname==='/api/files/delete'){
       const ids=Array.isArray(b.ids)?b.ids:[b.id];const before=(sess.data.files||[]).length;sess.data.files=(sess.data.files||[]).filter(f=>!ids.includes(f.id));const deleted=before-sess.data.files.length;if(deleted){recordTask(sess,{type:'文件删除',source:'文件中心',format:'本地文件',inputCount:deleted,successCount:deleted,skipped:0,detail:'删除 '+deleted+' 个归档文件'});save(sess)}return json(res,200,{deleted,files:(sess.data.files||[]).map(publicFileMeta)});
     }
+    if(u.pathname==='/api/files/preview'){const f=(sess.data.files||[]).find(x=>x.id===b.id);if(!f)return json(res,404,{error:'文件不存在'});if(f.format==='ZIP'||f.size>512*1024)return json(res,415,{error:'该文件不支持在线预览或超过 512 KB'});const text=Buffer.from(f.contentBase64,'base64').toString('utf8');if(text.includes('\u0000'))return json(res,415,{error:'二进制文件不支持预览'});return json(res,200,{name:f.name,format:f.format,text:text.slice(0,120000)});}
     if(u.pathname==='/api/files/download'){
       const f=(sess.data.files||[]).find(x=>x.id===b.id);if(!f)return json(res,404,{error:'文件不存在'});recordTask(sess,{type:'文件下载',source:f.name,format:f.format,inputCount:1,successCount:1,skipped:0,detail:'从加密文件中心下载'});save(sess);return json(res,200,{name:f.name,mime:f.mime,contentBase64:f.contentBase64});
     }
