@@ -329,6 +329,15 @@ document.title='MoyanTools · OAuth 凭据格式转换';
         const folder={id:crypto.randomUUID(),name,parentId:(sess.data.folders.some(f=>f.id===b.parentId)?b.parentId:'root'),createdAt:new Date().toISOString()};sess.data.folders.push(folder);save(sess);return json(res,201,{folder,folders:sess.data.folders});
       }
     }
+    if(u.pathname==='/api/folders/update'){
+      const f=sess.data.folders.find(x=>x.id===b.id);if(!f)return json(res,404,{error:'文件夹不存在'});
+      if('name' in b){const name=safeText(b.name,48);if(!name)return json(res,400,{error:'名称不能为空'});if(sess.data.folders.some(x=>x.id!==f.id&&x.name.toLowerCase()===name.toLowerCase()))return json(res,409,{error:'同名文件夹已存在'});f.name=name;}
+      if('parentId' in b){const parent=b.parentId==='root'?null:sess.data.folders.find(x=>x.id===b.parentId);if(b.parentId!=='root'&&!parent)return json(res,400,{error:'父文件夹不存在'});let cur=parent;while(cur){if(cur.id===f.id)return json(res,400,{error:'不能将文件夹移动到自身或其子目录'});cur=sess.data.folders.find(x=>x.id===cur.parentId)}f.parentId=parent?parent.id:'root';}
+      save(sess);return json(res,200,{folder:f,folders:sess.data.folders});
+    }
+    if(u.pathname==='/api/tags/rename'){
+      const from=safeText(b.from,24),to=safeText(b.to,24);if(!from||!to)return json(res,400,{error:'标签名称不能为空'});let changed=0;for(const f of sess.data.files||[])if((f.tags||[]).includes(from)){f.tags=[...new Set(f.tags.map(t=>t===from?to:t))].slice(0,12);changed++}save(sess);return json(res,200,{changed});
+    }
     if(u.pathname==='/api/folders/delete'){
       const folder=sess.data.folders.find(f=>f.id===b.id);if(!folder)return json(res,404,{error:'文件夹不存在'});
       if(sess.data.folders.some(f=>f.parentId===folder.id))return json(res,409,{error:'请先移动或删除子文件夹'});
