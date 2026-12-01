@@ -1,0 +1,310 @@
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+
+const HOST = '127.0.0.1';
+const PORT = Number(process.env.PORT || 4177);
+const DATA_DIR = path.join(process.env.LOCALAPPDATA || process.cwd(), 'MoyanToolsLocal');
+const VAULT_FILE = path.join(DATA_DIR, 'vault.enc.json');
+const sessions = new Map();
+fs.mkdirSync(DATA_DIR, { recursive: true });
+
+const html = fs.readFileSync(path.join(__dirname, 'ui.html'), 'utf8');
+
+function json(res, status, value) {
+  res.writeHead(status, {'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'});
+  res.end(JSON.stringify(value));
+}
+function readBody(req) {
+  return new Promise((resolve,reject) => {
+    let s='';
+    req.on('data', c => { s+=c; if(s.length>5e6) reject(Error('请求过大')); });
+    req.on('end', () => { try { resolve(JSON.parse(s||'{}')); } catch { reject(Error('JSON 无效')); } });
+  });
+}
+function derive(pin,salt) {
+  return crypto.scryptSync(pin,salt,32,{N:32768,r:8,p:1,maxmem:64*1024*1024});
+}
+function encryptPayload(data,key,salt) {
+  const iv=crypto.randomBytes(12), c=crypto.createCipheriv('aes-256-gcm',key,iv);
+  const ciphertext=Buffer.concat([c.update(JSON.stringify(data),'utf8'),c.final()]);
+  return {version:1,algorithm:'AES-256-GCM',salt:salt.toString('base64'),iv:iv.toString('base64'),tag:c.getAuthTag().toString('base64'),data:ciphertext.toString('base64')};
+}
+function decrypt(box,key) {
+  const d=crypto.createDecipheriv('aes-256-gcm',key,Buffer.from(box.iv,'base64'));
+  d.setAuthTag(Buffer.from(box.tag,'base64'));
+  return JSON.parse(Buffer.concat([d.update(Buffer.from(box.data,'base64')),d.final()]).toString('utf8'));
+}
+function newSession(pin) {
+  let salt,key,data,dirty=false;
+  if(fs.existsSync(VAULT_FILE)) {
+    const box=JSON.parse(fs.readFileSync(VAULT_FILE,'utf8'));
+    salt=Buffer.from(box.salt,'base64'); key=derive(pin,salt); data=decrypt(box,key);
+    if(!Array.isArray(data.accounts)) data.accounts=[];
+    if(!Array.isArray(data.quarantinedAccounts)) data.quarantinedAccounts=[];
+    const keep=[];
+    for(const account of data.accounts) {
+      if(isValidAccountEmail(account.email)) keep.push(account);
+      else {
+        data.quarantinedAccounts.push({id:crypto.randomUUID(),record:account,reason:'原记录的账号字段不是有效邮箱，已从账号队列隔离',quarantinedAt:new Date().toISOString()});
+        dirty=true;
+      }
+    }
+    if(dirty) data.accounts=keep;
+  } else {
+    salt=crypto.randomBytes(16); key=derive(pin,salt);
+    data={accounts:[],quarantinedAccounts:[],createdAt:new Date().toISOString()};
+    dirty=true;
+  }
+  if(dirty) fs.writeFileSync(VAULT_FILE,JSON.stringify(encryptPayload(data,key,salt)),'utf8');
+  return {key,salt,data};
+}
+function save(sess) {
+  const tmp=VAULT_FILE+'.tmp';
+  fs.writeFileSync(tmp,JSON.stringify(encryptPayload(sess.data,sess.key,sess.salt)));
+  fs.renameSync(tmp,VAULT_FILE);
+}
+function getSession(req) {
+  const t=(req.headers.authorization||'').replace(/^Bearer /,'');
+  return sessions.get(t);
+}
+function publicAccounts(items) {
+  return items.map(({id,email,password,secret,notes,status,createdAt,workspace,team,ip,country,node,snapshot,result,package:packageName})=>({
+    id,email,hasPassword:!!password,hasTotp:!!secret,notes,status,createdAt,workspace:workspace||'',team:team||'',ip:ip||'',country:country||'',node:node||'',snapshot:snapshot||'',result:result||'',package:packageName||''
+  }));
+}
+function splitCsvLine(line,delimiter=',') {
+  const out=[]; let cur='',quoted=false;
+  for(let i=0;i<line.length;i++) {
+    const ch=line[i];
+    if(ch==='"'&&line[i+1]==='"'&&quoted){cur+='"';i++;}
+    else if(ch==='"'){quoted=!quoted;}
+    else if(ch===delimiter&&!quoted){out.push(cur.trim());cur='';}
+    else cur+=ch;
+  }
+  out.push(cur.trim()); return out;
+}
+function isValidAccountEmail(value) {
+  const email=String(value||'').trim();
+  if(email.length>254||!/^[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?(?:\.[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?)+$/i.test(email)) return false;
+  const domain=email.split('@').pop().toLowerCase();
+  if(['example.com','example.org','example.net','invalid.com','localhost'].includes(domain)) return false;
+  return true;
+}
+function isPlausiblePassword(value) {
+  const p=String(value||'');
+  if(!p||p.length>256||/[\r\n\u0000-\u001f]/.test(p)||/[\u3400-\u9fff]/.test(p)) return false;
+  if(/https?:\/\//i.test(p)||/(选择邮箱|不是谷歌|登录教程|使用说明|卡密内容|格式|点击|视频|账号登录)/i.test(p)) return false;
+  return true;
+}
+function isPlausibleTotp(value) {
+  const s=String(value||'').trim();
+  if(!s) return true;
+  if(/^otpauth:\/\//i.test(s)) { try { return /^[A-Z2-7]{10,64}$/i.test(new URL(s).searchParams.get('secret')||''); } catch { return false; } }
+  return /^[A-Z2-7\s=-]{10,80}$/i.test(s) && s.replace(/[\s=-]/g,'').length>=10;
+}
+function parseImport(text,requirePassword=true) {
+  const trimmed=String(text||'').replace(/^\uFEFF/,'').trim();
+  if(!trimmed) return {rows:[],skipped:0,errors:[]};
+  let source=[];
+  const toFields=x=>[
+    x.email||x.account||x.username||'',
+    x.password||x.pass||'',
+    x.secret||x.totp||x.twofa||x.twoFactorSecret||'',
+    x.notes||x.remark||'',
+    x.workspace||x.workSpace||'',
+    x.team||x.teamName||'',
+    x.ip||x.exitIp||x.proxyIp||'',
+    x.country||'',
+    x.node||x.proxyNode||'',
+    x.snapshot||x.checkpoint||'',
+    x.result||x.packageResult||'',
+    x.package||x.plan||''
+  ];
+  if(trimmed.startsWith('[')||trimmed.startsWith('{')) {
+    try {
+      const parsed=JSON.parse(trimmed);
+      const arr=Array.isArray(parsed)?parsed:(parsed.accounts||parsed.rows||parsed.data||(parsed.email||parsed.account?[parsed]:null));
+      if(!Array.isArray(arr)) throw Error('JSON 中未找到账号数组或账号对象');
+      source=arr.map(toFields);
+    } catch(err) {
+      if(trimmed.startsWith('{') && trimmed.includes('\n')) {
+        source=trimmed.split(/\r?\n/).map(line=>{try{const x=JSON.parse(line);return toFields(x)}catch{return null}}).filter(Boolean);
+        if(!source.length) throw err;
+      } else throw err;
+    }
+  } else {
+    source=trimmed.split(/\r?\n/).map(line=>{
+      const s=line.trim();
+      if(!s||/^(#|\/\/|;)/.test(s)||/^={2,}|^-{3,}|^\*{2,}/.test(s)) return null;
+      if(s.includes('----')) return s.split('----').map(v=>v.trim());
+      const delimiter=s.includes('\t')?'\t':s.includes('|')?'|':',';
+      return splitCsvLine(s,delimiter);
+    }).filter(Boolean);
+  }
+  const rows=[],errors=[]; let skipped=0;
+  const aliases={
+    email:['email','邮箱','账号','account','username'],
+    password:['password','pass','密码'],
+    secret:['secret','totp','2fa','2fa密钥','totp密钥','twofa'],
+    notes:['notes','note','remark','备注'],
+    workspace:['workspace','workspaceid','工作区','工作区id'],
+    team:['team','teamname','团队'],
+    ip:['ip','exitip','proxyip','出口ip'],
+    country:['country','国家','地区'],
+    node:['node','proxynode','节点','代理节点'],
+    snapshot:['snapshot','checkpoint','快照'],
+    result:['result','结果','状态结果'],
+    package:['package','plan','套餐']
+  };
+  const header=source.length?source[0].map(v=>String(v??'').trim().toLowerCase().replace(/[ _-]/g,'')):[];
+  const headerMode=header.some(v=>aliases.email.includes(v)) && (header.some(v=>aliases.workspace.includes(v)||aliases.ip.includes(v)||aliases.password.includes(v)));
+  const indexFor=key=>header.findIndex(v=>aliases[key].includes(v));
+  const start=headerMode?1:0;
+  for(let i=start;i<source.length;i++) {
+    const fields=source[i].map(v=>String(v??'').trim());
+    const value=(key,fallback)=>{const ix=headerMode?indexFor(key):fallback;return ix>=0?(fields[ix]||''):'';};
+    const email=(value('email',0)||'').replace(/^["']|["']$/g,'');
+    const password=value('password',1),secret=value('secret',2);
+    const notes=value('notes',3),workspace=value('workspace',4),team=value('team',5),ip=value('ip',6),country=value('country',7),node=value('node',8),snapshot=value('snapshot',9),result=value('result',10),packageName=value('package',11);
+    if(!isValidAccountEmail(email)||(requirePassword&&!isPlausiblePassword(password))||!isPlausibleTotp(secret)) {
+      skipped++; if(errors.length<12) errors.push('第 '+(i+1)+' 行：邮箱、密码或 2FA 字段不符合账号格式，已跳过'); continue;
+    }
+    rows.push({email,password,secret,notes,workspace,team,ip,country,node,snapshot,result,package:packageName});
+  }
+  return {rows,skipped,errors};
+}
+function totp(secret) {
+  let value=String(secret||'').trim();
+  if(value.toLowerCase().startsWith('otpauth://')) {
+    try { value=new URL(value).searchParams.get('secret')||''; } catch {}
+  }
+  const clean=value.replace(/[\s=-]/g,'').toUpperCase();
+  const alphabet='ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'; let bits='';
+  for(const ch of clean){const n=alphabet.indexOf(ch);if(n<0)throw Error('TOTP 密钥格式无效');bits+=n.toString(2).padStart(5,'0');}
+  const bytes=[];for(let i=0;i+8<=bits.length;i+=8)bytes.push(parseInt(bits.slice(i,i+8),2));
+  if(!bytes.length)throw Error('TOTP 密钥为空或无效');
+  const counter=Math.floor(Date.now()/30000), b=Buffer.alloc(8);b.writeBigUInt64BE(BigInt(counter));
+  const h=crypto.createHmac('sha1',Buffer.from(bytes)).update(b).digest(),o=h[h.length-1]&15;
+  const n=(h.readUInt32BE(o)&0x7fffffff)%1000000;
+  return {code:String(n).padStart(6,'0'),remaining:30-Math.floor(Date.now()/1000)%30};
+}
+function safeText(v,max=500){return String(v||'').trim().slice(0,max);}
+const server=http.createServer(async(req,res)=>{
+  try {
+    const u=new URL(req.url,'http://127.0.0.1');
+    if(req.headers.host&&!/^127\.0\.0\.1(:\d+)?$/.test(req.headers.host)){res.writeHead(403);return res.end('Forbidden');}
+    if(req.method==='GET'&&u.pathname==='/'){
+      res.writeHead(200,{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store'});
+      return res.end(html);
+    }
+    if(req.method==='GET'&&u.pathname==='/authconv'){
+      const authPath=path.join(__dirname,'vendor','authconv','dist','index.html');
+      let authHtml=fs.readFileSync(authPath,'utf8');
+      const themePatch=`<style>
+:root,html[data-theme="light"]{color-scheme:light;--bg:#eaf0fc;--panel:rgba(249,252,255,.84);--panel-strong:rgba(250,252,255,.96);--panel-soft:rgba(232,240,253,.86);--text:#17243b;--muted:#6f7f98;--muted-strong:#43536c;--line:rgba(184,201,230,.68);--line-soft:rgba(205,219,240,.66);--accent:#285bd7;--accent-hover:#1f4fbf;--accent-strong:#1f4fbf;--accent-soft:#eaf1ff;--accent-glow:rgba(40,91,215,.18);--draft-bg:#f2f6fd;--draft-line:#9bb4e7;--draft-text:#465b7a;--code-bg:#f5f8ff;--code-text:#1e3557;--code-decor-bg:#eaf0fc;--code-decor-border:#d5e0f1;--drag-overlay-bg:rgba(223,234,252,.72);--drag-box-bg:rgba(249,252,255,.9);--glow-color-1:rgba(71,117,211,.14);--glow-color-2:rgba(116,133,230,.12)}
+html,body{min-height:100%;background:#eaf0fc}
+body{background:radial-gradient(ellipse 68% 58% at 4% 4%,rgba(177,199,255,.68) 0%,rgba(206,220,255,.35) 42%,transparent 78%),radial-gradient(ellipse 55% 60% at 96% 26%,rgba(198,214,250,.62) 0%,rgba(220,231,250,.28) 48%,transparent 82%),linear-gradient(125deg,#e6edff 0%,#f1f5fc 46%,#e8effc 100%);padding:28px 20px}
+.shell{height:auto;min-height:calc(100vh - 56px);max-height:none}
+.panel,.input-pane,.output-pane{border-color:rgba(184,201,230,.7)}
+#sessionButton,#refreshTokenToggleContainer{display:none!important}
+.local-converter-nav{width:min(1480px,100%);margin:0 auto 14px;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 14px;border:1px solid rgba(184,201,230,.72);border-radius:12px;background:rgba(249,252,255,.78);box-shadow:0 6px 20px rgba(43,72,125,.06);color:#52647f;font-size:12px}
+.local-converter-nav button{border:1px solid #cbd8eb;border-radius:8px;background:#fff;color:#285bd7;padding:7px 11px;font-weight:700;cursor:pointer}
+.local-converter-nav span{font-size:11px;color:#71819a}
+</style>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop stop-color='%23163e78'/%3E%3Cstop offset='1' stop-color='%234d80e8'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='17' fill='url(%23g)'/%3E%3Cpath d='M14 45V19h7l11 14 11-14h7v26h-8V31L32 43 22 31v14z' fill='white'/%3E%3C/svg%3E">
+<script>
+try{const k='authconv.preferences.v1';const p=JSON.parse(localStorage.getItem(k)||'{}');if(!p.themeMode)p.themeMode='light';if(!p.locale)p.locale='zh';p.verifyTokens=true;p.allowSyntheticIdToken=false;p.includeRefreshToken=false;localStorage.setItem(k,JSON.stringify(p));}catch{}
+document.title='MoyanTools · OAuth 凭据格式转换';
+</script>`;
+      authHtml=authHtml.replace('</head>',themePatch+'</head>');
+      authHtml=authHtml.replace('<main class="shell">','<div class="local-converter-nav"><button type="button" onclick="window.parent.document.querySelector(\'[data-tab=accounts]\').click()">← 返回 MoyanTools</button><span>本地文件转换 · 默认离线验真 · 不获取浏览器 Session</span></div><main class="shell">');
+      res.writeHead(200,{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','Content-Security-Policy':"default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; worker-src 'self' blob:; connect-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'; form-action 'self'"});
+      return res.end(authHtml);
+    }
+    if(req.method==='GET'&&u.pathname==='/api/state')return json(res,200,{exists:fs.existsSync(VAULT_FILE)});
+    if(req.method==='GET'&&u.pathname.startsWith('/fonts/')){
+      const name=path.basename(u.pathname);
+      if(!['Geist-latin-wght.woff2','GeistMono-latin-wght.woff2'].includes(name))return json(res,404,{error:'Not found'});
+      const fp=path.join(__dirname,'assets','fonts',name);
+      res.writeHead(200,{'Content-Type':'font/woff2','Cache-Control':'public, max-age=86400'});
+      return fs.createReadStream(fp).pipe(res);
+    }
+    if(req.method==='POST'&&u.pathname==='/api/unlock'){
+      const b=await readBody(req);
+      if(typeof b.password!=='string'||!/^\d{4}$/.test(b.password))return json(res,400,{error:'请输入恰好 4 位数字 PIN'});
+      try {
+        const s=newSession(b.password),token=crypto.randomBytes(32).toString('hex');
+        sessions.set(token,s);
+        return json(res,200,{token,accounts:publicAccounts(s.data.accounts),quarantineCount:s.data.quarantinedAccounts.length});
+      } catch { return json(res,401,{error:'PIN 不正确，或保险库文件损坏'}); }
+    }
+    const sess=getSession(req);
+    if(!sess)return json(res,401,{error:'保险库已锁定，请重新解锁'});
+    const b=await readBody(req);
+    if(u.pathname==='/api/lock'){
+      sessions.delete((req.headers.authorization||'').replace(/^Bearer /,''));
+      return json(res,200,{ok:true});
+    }
+    if(u.pathname==='/api/list')return json(res,200,{accounts:publicAccounts(sess.data.accounts)});
+    if(u.pathname==='/api/preview'){
+      const parsed=parseImport(b.text||'');
+      return json(res,200,{valid:parsed.rows.length,skipped:parsed.skipped,errors:parsed.errors});
+    }
+    if(u.pathname==='/api/convert-preview'){
+      const parsed=parseImport(b.text||'',false);
+      const rows=parsed.rows.map(a=>({email:a.email,notes:a.notes||'',workspace:a.workspace||'',team:a.team||'',ip:a.ip||'',country:a.country||'',node:a.node||'',snapshot:a.snapshot||'',result:a.result||'',package:a.package||''}));
+      return json(res,200,{valid:rows.length,skipped:parsed.skipped,errors:parsed.errors,rows,notice:'通用格式只导出非秘密元数据；密码、2FA 种子和会话令牌不会进入明文转换文件。'});
+    }
+    if(u.pathname==='/api/convert-vault'){
+      const rows=sess.data.accounts.map(a=>({email:a.email,notes:a.notes||'',workspace:a.workspace||'',team:a.team||'',ip:a.ip||'',country:a.country||'',node:a.node||'',snapshot:a.snapshot||'',result:a.result||'',package:a.package||''}));
+      return json(res,200,{valid:rows.length,skipped:0,errors:[],rows,notice:'已从当前保险库读取非秘密元数据；密码、2FA 种子和会话令牌已排除。'});
+    }
+    if(u.pathname==='/api/import'){
+      const parsed=parseImport(b.text||'');let added=0,duplicates=0;
+      for(const a of parsed.rows){
+        if(sess.data.accounts.some(x=>x.email.toLowerCase()===a.email.toLowerCase())){duplicates++;continue;}
+        sess.data.accounts.push({id:crypto.randomUUID(),email:a.email,password:a.password,secret:a.secret,notes:a.notes,status:'待处理',createdAt:new Date().toISOString(),workspace:a.workspace,team:a.team,ip:a.ip,country:a.country,node:a.node,snapshot:a.snapshot,result:a.result,package:a.package});added++;
+      }
+      save(sess);
+      return json(res,200,{added,skipped:parsed.skipped,duplicates,errors:parsed.errors,accounts:publicAccounts(sess.data.accounts)});
+    }
+    if(u.pathname==='/api/add'){
+      if(!isValidAccountEmail(b.email))return json(res,400,{error:'请输入有效邮箱地址'});
+      sess.data.accounts.push({id:crypto.randomUUID(),email:safeText(b.email,320),password:String(b.password||''),secret:String(b.secret||''),notes:safeText(b.notes),workspace:safeText(b.workspace,180),team:safeText(b.team,180),ip:safeText(b.ip,80),country:safeText(b.country,80),node:safeText(b.node,180),snapshot:safeText(b.snapshot,120),result:safeText(b.result,180),package:safeText(b.package,120),status:'待处理',createdAt:new Date().toISOString()});
+      save(sess);return json(res,200,{accounts:publicAccounts(sess.data.accounts)});
+    }
+    if(u.pathname==='/api/update-meta'){
+      const a=sess.data.accounts.find(x=>x.id===b.id);if(!a)return json(res,404,{error:'账号不存在'});
+      for(const k of ['workspace','team','ip','country','node','snapshot','result','package','notes'])if(k in b)a[k]=safeText(b[k],k==='notes'?500:180);
+      save(sess);return json(res,200,{accounts:publicAccounts(sess.data.accounts)});
+    }
+    if(u.pathname==='/api/status'){
+      const a=sess.data.accounts.find(x=>x.id===b.id);if(!a)return json(res,404,{error:'账号不存在'});
+      if(!['待处理','已核验','需检查'].includes(b.status))return json(res,400,{error:'状态无效'});
+      a.status=b.status;save(sess);return json(res,200,{accounts:publicAccounts(sess.data.accounts)});
+    }
+    if(u.pathname==='/api/delete'){
+      sess.data.accounts=sess.data.accounts.filter(x=>x.id!==b.id);save(sess);
+      return json(res,200,{accounts:publicAccounts(sess.data.accounts)});
+    }
+    if(u.pathname==='/api/totps'){
+      const result={},ids=Array.isArray(b.ids)?b.ids:[];
+      for(const a of sess.data.accounts)if(ids.includes(a.id)&&a.secret){try{result[a.id]=totp(a.secret);}catch{result[a.id]={error:'密钥格式无效'};}}
+      return json(res,200,result);
+    }
+    if(u.pathname==='/api/reveal'){
+      const a=sess.data.accounts.find(x=>x.id===b.id);if(!a)return json(res,404,{error:'账号不存在'});
+      return json(res,200,{email:a.email,password:a.password||'',secret:a.secret||'',notes:a.notes||'',workspace:a.workspace||'',team:a.team||'',ip:a.ip||'',country:a.country||'',node:a.node||'',snapshot:a.snapshot||'',result:a.result||'',package:a.package||''});
+    }
+    if(u.pathname==='/api/account-export'){
+      const a=sess.data.accounts.find(x=>x.id===b.id);if(!a)return json(res,404,{error:'账号不存在'});
+      return json(res,200,encryptPayload(a,sess.key,sess.salt));
+    }
+    if(u.pathname==='/api/quarantine')return json(res,200,{items:(sess.data.quarantinedAccounts||[]).map(q=>({id:q.id,reason:q.reason,preview:safeText(q.record?.email||q.record?.notes||'（无文本）',140),quarantinedAt:q.quarantinedAt}))});
+    if(u.pathname==='/api/backup')return json(res,200,JSON.parse(fs.readFileSync(VAULT_FILE,'utf8')));
+    return json(res,404,{error:'Not found'});
+  } catch(e) { json(res,400,{error:e.message||'请求失败'}); }
+});
+server.listen(PORT,HOST,()=>console.log('MoyanTools Local listening at http://'+HOST+':'+PORT));

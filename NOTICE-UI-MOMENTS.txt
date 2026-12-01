@@ -1,0 +1,7 @@
+UI reference: guanmo-ai/ui-moments
+Repository: https://github.com/guanmo-ai/ui-moments
+License: MIT
+
+The project uses its visual and interaction patterns as a design reference. The Geist and Geist Mono font files are copied into assets/fonts/ and retain their upstream SIL Open Font License notices (OFL-Geist.txt and OFL-GeistMono.txt).
+
+The complete upstream reference repository is not included in this application repository. See upstream LICENSE and CREDITS.md for third-party component attribution.

@@ -1,0 +1,14 @@
+node_modules/
+backups/
+authconv-reference/
+ui-moments-reference/
+ui-check.js
+ui-check-latest.js
+server.js.bak*
+*.log
+.env
+.env.*
+*.enc.json
+vault.enc.json
+.DS_Store
+Thumbs.db
