@@ -19,7 +19,7 @@ function json(res, status, value) {
 function readBody(req) {
   return new Promise((resolve,reject) => {
     let s='';
-    req.on('data', c => { s+=c; if(s.length>5e6) reject(Error('请求过大')); });
+    req.on('data', c => { s+=c; if(s.length>35e6) reject(Error('请求过大（最大 35 MB）')); });
     req.on('end', () => { try { resolve(JSON.parse(s||'{}')); } catch { reject(Error('JSON 无效')); } });
   });
 }
@@ -441,6 +441,20 @@ document.title='MoyanTools · OAuth 凭据格式转换';
     }
     if(u.pathname==='/api/quarantine')return json(res,200,{items:(sess.data.quarantinedAccounts||[]).map(q=>({id:q.id,reason:q.reason,preview:safeText(q.record?.email||q.record?.notes||'（无文本）',140),quarantinedAt:q.quarantinedAt}))});
     if(u.pathname==='/api/backup')return json(res,200,JSON.parse(fs.readFileSync(VAULT_FILE,'utf8')));
+    if(u.pathname==='/api/backup/inspect'){
+      const box=b.backup;if(!box||box.algorithm!=='AES-256-GCM'||box.salt!==sess.salt.toString('base64'))return json(res,400,{error:'备份格式无效，或不属于当前保险库 / PIN'});
+      let data;try{data=decrypt(box,sess.key)}catch{return json(res,400,{error:'备份校验失败：PIN 不匹配或文件已损坏'})}
+      if(!data||!Array.isArray(data.accounts)||!Array.isArray(data.files))return json(res,400,{error:'备份数据结构不完整'});
+      return json(res,200,{valid:true,createdAt:data.createdAt||'',accounts:data.accounts.length,files:data.files.length,folders:(data.folders||[]).length,tasks:(data.tasks||[]).length,bytes:Buffer.byteLength(JSON.stringify(box))});
+    }
+    if(u.pathname==='/api/backup/restore'){
+      const box=b.backup;if(!box||box.algorithm!=='AES-256-GCM'||box.salt!==sess.salt.toString('base64'))return json(res,400,{error:'备份不属于当前保险库 / PIN'});
+      let data;try{data=decrypt(box,sess.key)}catch{return json(res,400,{error:'备份校验失败'})}
+      if(!data||!Array.isArray(data.accounts)||!Array.isArray(data.files)||!Array.isArray(data.folders||[]))return json(res,400,{error:'备份结构不完整，已拒绝恢复'});
+      if(data.accounts.some(a=>!isValidAccountEmail(a.email)))return json(res,400,{error:'备份包含无效账号记录，已拒绝覆盖'});
+      if(data.files.length>100||data.files.reduce((n,f)=>n+(Number(f.size)||0),0)>20*1024*1024)return json(res,400,{error:'备份文件数量或容量超过当前限制'});
+      sess.data={...data,accounts:data.accounts,files:data.files,folders:data.folders||[],tasks:Array.isArray(data.tasks)?data.tasks:[],quarantinedAccounts:Array.isArray(data.quarantinedAccounts)?data.quarantinedAccounts:[]};save(sess);recordTask(sess,{type:'备份恢复',source:'本地加密备份',format:'AES-256-GCM',inputCount:data.accounts.length+data.files.length,successCount:data.accounts.length+data.files.length,skipped:0,detail:'恢复已通过校验的保险库备份'});save(sess);return json(res,200,{ok:true,accounts:sess.data.accounts.length,files:sess.data.files.length});
+    }
     return json(res,404,{error:'Not found'});
   } catch(e) { json(res,400,{error:e.message||'请求失败'}); }
 });
